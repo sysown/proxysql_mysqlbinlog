@@ -1,0 +1,38 @@
+--- a/libmariadb/mariadb_rpl.c
++++ b/libmariadb/mariadb_rpl.c
+@@ -1792,6 +1792,7 @@
+       */
+ 
+       uint32_t bitmap_len= 0;
++      size_t extra_payload_size= 0;
+ 
+       RPL_CHECK_POST_HEADER_LEN(ev, ev_end, rpl_event->event_type);
+ 
+@@ -1823,11 +1824,23 @@
+         RPL_CHECK_POS(ev, ev_end, 2);
+         rpl_event->event.rows.extra_data_size= uint2korr(ev);
+         ev+= 2;
+-        RPL_CHECK_POS(ev, ev_end, rpl_event->event.rows.extra_data_size);
+-        if (rpl_event->event.rows.extra_data_size - 2 > 0)
++        /* extra_data_size includes its own 2-byte length field */
++        if (rpl_event->event.rows.extra_data_size < 2)
++          goto malformed_packet;
++        extra_payload_size= rpl_event->event.rows.extra_data_size - 2;
++        RPL_CHECK_POS(ev, ev_end, extra_payload_size);
++        if (extra_payload_size > 0)
+         {
+-          rpl_alloc_set_string_and_len(rpl_event, rpl_event->event.rows.extra_data, ev, rpl_event->event.rows.extra_data_size - 2);
+-          ev+= (rpl_event->event.rows.extra_data_size -2);
++          /*
++            extra_data is declared as void*, not MARIADB_STRING*: copy the raw
++            bytes (e.g. MySQL 8.0.16+ partition id) instead of writing through
++            a NULL MARIADB_STRING pointer.
++          */
++          if (!(rpl_event->event.rows.extra_data=
++                ma_alloc_root(&rpl_event->memroot, extra_payload_size)))
++            goto mem_error;
++          memcpy(rpl_event->event.rows.extra_data, ev, extra_payload_size);
++          ev+= extra_payload_size;
+         }
+       }
+       /* END_ROWS_EVENT_V2 */

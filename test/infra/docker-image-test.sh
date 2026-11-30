@@ -46,7 +46,8 @@ port_for() {
 MYSQL_PORT=$(port_for "$MYSQL_VERSION") || exit 1
 
 NORMAL_TESTS="test_basic_startup-t test_basic_updates-t test_connect_disconnect-t \
-              test_consecutive_writes-t test_multi_client-t test_sparse_intervals-t"
+              test_consecutive_writes-t test_multi_client-t test_sparse_intervals-t \
+              test_partitioned_table_writes-t"
 BATCH_TESTS="test_batched_updates-t"
 
 NET=""
