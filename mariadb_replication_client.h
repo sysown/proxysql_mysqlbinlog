@@ -22,9 +22,10 @@ struct MariaDBConnectionOptions {
 /**
  * Small ownership wrapper around MariaDB Connector/C's replication API.
  *
- * It starts at the source's binlog position captured with the GTID set it
- * publishes. This mirrors the reader's historical libslave behavior: the
- * listener reports current state, then receives new GTIDs.
+ * It publishes the GTID set of a snapshot, then streams from the snapshot
+ * position, or on MySQL from the start of that binlog file, so that a
+ * transaction committing during the snapshot is not missed. GTIDs already in
+ * the snapshot may be re-delivered and must be ignored by the callback.
  */
 class MariaDBReplicationClient {
    public:

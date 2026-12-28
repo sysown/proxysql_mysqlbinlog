@@ -116,7 +116,7 @@ uint32_t next_replication_server_id() {
 struct MariaDBReplicationClient::Impl {
 	explicit Impl(const MariaDBConnectionOptions& value)
 	    : options(value), mysql(nullptr), rpl(nullptr), snapshot_position(0),
-	      has_snapshot(false), server_id(next_replication_server_id()) {}
+	      has_snapshot(false), stream_from_file_start(false), server_id(next_replication_server_id()) {}
 
 	MariaDBConnectionOptions options;
 	MYSQL* mysql;
@@ -124,6 +124,7 @@ struct MariaDBReplicationClient::Impl {
 	std::string snapshot_filename;
 	unsigned long snapshot_position;
 	bool has_snapshot;
+	bool stream_from_file_start;
 	unsigned int server_id;
 };
 
@@ -256,6 +257,8 @@ GTID_Set MariaDBReplicationClient::snapshot() {
 	impl_->snapshot_filename = row[0];
 	impl_->snapshot_position = position;
 	impl_->has_snapshot = true;
+	// The set came from the same row as Position: see open_stream().
+	impl_->stream_from_file_start = nfields >= 5;
 	return set;
 }
 
@@ -287,11 +290,17 @@ void MariaDBReplicationClient::open_stream() {
 	if (!impl_->rpl)
 		throw std::runtime_error("mariadb_rpl_init failed");
 
+	// MySQL reads Executed_Gtid_Set before Position, and Position includes
+	// transactions flushed but not yet in gtid_executed (commit stage,
+	// semi-sync wait): they are in neither the snapshot nor a stream started
+	// at Position. Start at the beginning of the file instead; GTIDs already
+	// in the snapshot are dropped by the callback.
+	const unsigned long start =
+	    impl_->stream_from_file_start ? 4 : impl_->snapshot_position;
 	if (mariadb_rpl_optionsv(impl_->rpl, MARIADB_RPL_FILENAME,
 	                         const_cast<char*>(impl_->snapshot_filename.c_str()),
 	                         impl_->snapshot_filename.size()) ||
-	    mariadb_rpl_optionsv(impl_->rpl, MARIADB_RPL_START,
-	                         impl_->snapshot_position) ||
+	    mariadb_rpl_optionsv(impl_->rpl, MARIADB_RPL_START, start) ||
 	    mariadb_rpl_optionsv(impl_->rpl, MARIADB_RPL_SERVER_ID,
 	                         impl_->server_id)) {
 		std::runtime_error error =
