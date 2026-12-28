@@ -30,7 +30,9 @@ namespace {
 
 const int kTests = 6;
 const int kBigRows = 48000;  // 1 KiB each
-const long kMaxPeakKiB = 64 * 1024;  // the event alone is ~48 MB
+// The event alone is ~48 MB; reassembling it without copying it would still
+// add ~48 MB to the ~11 MB baseline.
+const long kMaxPeakKiB = 40 * 1024;
 
 std::string query_value(MySQLClient& db, const char* sql) {
 	std::string out;
