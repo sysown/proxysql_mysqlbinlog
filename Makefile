@@ -55,10 +55,13 @@ SRCS=proxysql_binlog_reader.cpp proxysql_gtid.cpp mariadb_replication.cpp mariad
 proxysql_binlog_reader: $(SRCS) libev libdaemon mariadb-connector
 	@$(CXX) -o proxysql_binlog_reader $(SRCS) -std=c++11 -DGITVERSION=\"$(GIT_VERSION)\" -ggdb $(DEPS) $(IDIRS) -rdynamic $(MARIADB_LIBS) -lpthread
 
-$(MARIADB_CONNECTOR_C_LIBRARY): $(MARIADB_CONNECTOR_C_ARCHIVE) $(MARIADB_CONNECTOR_C_ARCHIVE).sha256
+MARIADB_CONNECTOR_C_PATCHES := patches/mariadb-connector-c-transaction-payload-event.patch
+
+$(MARIADB_CONNECTOR_C_LIBRARY): $(MARIADB_CONNECTOR_C_ARCHIVE) $(MARIADB_CONNECTOR_C_ARCHIVE).sha256 $(MARIADB_CONNECTOR_C_PATCHES)
 	sha256sum -c $(MARIADB_CONNECTOR_C_ARCHIVE).sha256
 	rm -rf $(MARIADB_CONNECTOR_C_DIR)
 	tar -zxf $(MARIADB_CONNECTOR_C_ARCHIVE)
+	for p in $(MARIADB_CONNECTOR_C_PATCHES); do patch -d $(MARIADB_CONNECTOR_C_DIR) -p1 < $$p || exit 1; done
 	cmake -S $(MARIADB_CONNECTOR_C_DIR) -B $(MARIADB_CONNECTOR_C_DIR)/build -DCMAKE_BUILD_TYPE=Release -DWITH_UNIT_TESTS=OFF -DWITH_CURL=OFF -DCLIENT_PLUGIN_CACHING_SHA2_PASSWORD=STATIC
 	$(MAKE) -C $(MARIADB_CONNECTOR_C_DIR)/build mariadbclient
 

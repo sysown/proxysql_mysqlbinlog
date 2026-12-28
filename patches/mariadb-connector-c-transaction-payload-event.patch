@@ -1,0 +1,138 @@
+Return MySQL's TRANSACTION_PAYLOAD_EVENT (type 40) instead of failing, and keep
+only its header.
+
+With binlog_transaction_compression=ON (MySQL 8.0.20+), each transaction is a
+GTID_LOG_EVENT followed by one TRANSACTION_PAYLOAD_EVENT, which this connector
+does not know: the stream stops with CR_UNKNOWN_BINLOG_EVENT. The event is
+returned undecoded, like UNKNOWN_EVENT.
+
+The event is as large as the compressed transaction. On the binlog stream,
+ma_net_read() reads its further 16 MB parts over each other and only its
+header is copied, so memory stays at about one packet. Set by
+mariadb_rpl_open() (not with semi-sync), cleared by the next command.
+
+Applied with `patch -p1` from the extracted connector directory.
+
+--- a/include/ma_common.h
++++ b/include/ma_common.h
+@@ -105,8 +105,14 @@
+   int extended_errno;
+   ma_compress_ctx *compression_ctx;
+   MARIADB_COMPRESSION_PLUGIN *compression_plugin;
++  /* Binlog event type read up to its header only (0: off). Set by
++     mariadb_rpl_open(), cleared by the next command. */
++  unsigned char rpl_header_only_type;
+ };
+ 
++/* Status byte + binlog event header (v4) */
++#define MA_RPL_PACKET_HEADER_SIZE 20
++
+ struct st_mariadb_session_state
+ {
+   LIST *list,
+--- a/include/mariadb_rpl.h
++++ b/include/mariadb_rpl.h
+@@ -134,6 +134,7 @@
+   VIEW_CHANGE_EVENT= 37,
+   XA_PREPARE_LOG_EVENT= 38,
+   PARTIAL_UPDATE_ROWS_EVENT = 39,
++  TRANSACTION_PAYLOAD_EVENT = 40,
+ 
+   /*
+     Add new events here - right above this comment!
+--- a/libmariadb/ma_net.c
++++ b/libmariadb/ma_net.c
+@@ -441,13 +441,32 @@
+   {
+ #endif
+     len = ma_real_read (net,(size_t *)&complen);
+-    if (len == MAX_PACKET_LENGTH)
++    if (len == MAX_PACKET_LENGTH &&
++        net->extension->rpl_header_only_type &&
++        net->buff[net->where_b] == 0 &&
++        net->buff[net->where_b + 5] == net->extension->rpl_header_only_type)
++    {
++      /* Binlog event kept up to its header only (status byte 0, type at
++         offset 5): read every further part over the previous one, so the
++         buffer does not grow to the size of the event. */
++      ulong last_pos= net->where_b;
++
++      net->where_b+= MA_RPL_PACKET_HEADER_SIZE;
++      do
++      {
++        len= ma_real_read(net, &complen);
++      } while (len == MAX_PACKET_LENGTH);
++      net->where_b= last_pos;
++      if (len != packet_error)
++        len= MA_RPL_PACKET_HEADER_SIZE;
++    }
++    else if (len == MAX_PACKET_LENGTH)
+     {
+       /* multi packet read */
+       size_t length= 0;
+       ulong last_pos= net->where_b;
+ 
+-      do 
++      do
+       {
+         length+= len;
+         net->where_b+= (unsigned long)len;
+--- a/libmariadb/mariadb_lib.c
++++ b/libmariadb/mariadb_lib.c
+@@ -416,6 +416,10 @@
+   NET *net= &mysql->net;
+   int result= -1;
+ 
++  /* A new command ends any binlog stream (see mariadb_rpl_open()) */
++  if (net->extension)
++    net->extension->rpl_header_only_type= 0;
++
+   /* CONC-589: If reconnect option was specified, we have to check if the connection
+                (socket) is still available */
+   if (command != COM_QUIT && mysql->options.reconnect && !ma_pvio_is_alive(mysql->net.pvio))
+--- a/libmariadb/mariadb_rpl.c
++++ b/libmariadb/mariadb_rpl.c
+@@ -837,7 +837,14 @@
+     memcpy(ptr, rpl->filename, rpl->filename_length);
+     ptr+= rpl->filename_length;
+ 
+-    return (ma_simple_command(rpl->mysql, COM_BINLOG_DUMP, (const char *)buf, ptr - buf, 1, 0));
++    if (ma_simple_command(rpl->mysql, COM_BINLOG_DUMP, (const char *)buf, ptr - buf, 1, 0))
++      return 1;
++    /* Keep only the header of a TRANSACTION_PAYLOAD_EVENT (see ma_net_read()).
++       Not with semi-sync: its 2 extra bytes move the header. The next command
++       sent on this connection clears it. */
++    if (!rpl->is_semi_sync)
++      rpl->mysql->net.extension->rpl_header_only_type= TRANSACTION_PAYLOAD_EVENT;
++    return 0;
+   } else
+   {
+     char *buf[RPL_BINLOG_MAGIC_SIZE];
+@@ -1049,7 +1056,14 @@
+         if (rpl->mysql->net.read_pos[1 + 4] == HEARTBEAT_LOG_EVENT)
+           continue;
+       }
+- 
++
++      /* Same for an event that fits in one packet: copy its header only */
++      if (rpl->mysql->net.extension->rpl_header_only_type &&
++          pkt_len > MA_RPL_PACKET_HEADER_SIZE &&
++          rpl->mysql->net.read_pos[0] == 0 &&
++          rpl->mysql->net.read_pos[1 + 4] == rpl->mysql->net.extension->rpl_header_only_type)
++        pkt_len= MA_RPL_PACKET_HEADER_SIZE;
++
+       if (!(rpl_event->raw_data= ma_alloc_root(&rpl_event->memroot, pkt_len)))
+         goto mem_error;
+ 
+@@ -1165,6 +1179,11 @@
+     case UNKNOWN_EVENT:
+     case SLAVE_EVENT:
+       return rpl_event;
++    case TRANSACTION_PAYLOAD_EVENT:
++      /* MySQL 8.0.20+, binlog_transaction_compression=ON: one compressed
++         transaction, after its GTID_LOG_EVENT. Not decoded; from a server,
++         raw_data holds the header only and event_length the full size. */
++      return rpl_event;
+     case HEARTBEAT_LOG_EVENT:
+       len= rpl_event->event_length - (ev - ev_start) - (rpl->use_checksum ? 4 : 0) - (EVENT_HEADER_OFS - 1);
+       RPL_CHECK_POS(ev, ev_end, len);
